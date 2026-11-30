@@ -226,7 +226,7 @@ tabl-eval-*
   --output <DIR>                        results
       Directory for JSON reports.
   --memory-limit <SIZE>                 the cgroup's limit, else all RAM
-      Memory the engine may use, page cache included, like 4GB; at most the cgroup's limit.
+      Memory the engine may use, page cache included; at most the cgroup's limit.
   --perf-counters                       off
       Record system-wide hardware counters per phase; Linux and the perf-counters feature only.
   --between-runs <POLICY>               keep
@@ -285,7 +285,7 @@ tabl-generate
   --output <DIR>                        data/tpch-sf<SCALE>
       Destination folder.
   --threads <N>                         0
-      Generator threads, 0 for all cores.
+      Generator threads, 0 for every core in the affinity mask.
 
 tabl-download
   --dataset <DATASET>                   required

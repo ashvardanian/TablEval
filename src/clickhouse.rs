@@ -52,7 +52,7 @@ const DATASET: &str = "/dataset";
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
-    /// Time limit for container start and readiness.
+    /// Time limit for container start and readiness, like 120s.
     #[arg(long, env = "TABLEVAL_STARTUP_TIME_LIMIT", default_value = "120s", value_parser = parse_duration_flag)]
     startup_time_limit: Duration,
     /// The ClickHouse binary a stored source runs natively.

@@ -54,7 +54,7 @@ const DATABASE: &str = "molecules";
 struct Cli {
     #[command(flatten)]
     common: tableval::CommonArgs,
-    /// Time limit for every server's start, which replays its journal after an unclean shutdown.
+    /// Time limit for every server's start, which replays its journal after an unclean shutdown, like 600s.
     #[arg(long, env = "TABLEVAL_STARTUP_TIME_LIMIT", default_value = "600s", value_parser = parse_duration_flag)]
     startup_time_limit: Duration,
     /// The `mongod` binary each partition runs.

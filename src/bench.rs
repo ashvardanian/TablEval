@@ -259,12 +259,12 @@ pub fn spell_size(bytes: u64) -> String {
 
 /// `parse_size` for clap.
 pub fn parse_size_flag(text: &str) -> Result<u64> {
-    parse_size(text).ok_or_else(|| "expected a size like 4096, 64KB or 1GB".into())
+    parse_size(text).ok_or_else(|| "expected a size like 4096, 64KB or 16GB".into())
 }
 
 /// `parse_count` for clap.
 pub fn parse_count_flag(text: &str) -> Result<u64> {
-    parse_count(text).ok_or_else(|| "expected a positive count like 1500 or 100M".into())
+    parse_count(text).ok_or_else(|| "expected a positive count like 1000 or 10M".into())
 }
 
 /// Parses a thread count for clap, with `0` resolved to every available core.
@@ -273,8 +273,7 @@ pub fn parse_threads_flag(text: &str) -> Result<Threads> {
     match text {
         "0" => Ok(Threads(all_cores)),
         _ => parse_count(text)
-            .filter(|_| text.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|count| NonZeroUsize::new(count as usize))
+            .and_then(|count| usize::try_from(count).ok().and_then(NonZeroUsize::new))
             .map(Threads)
             .ok_or_else(|| "expected a count, 0 for all cores".into()),
     }
@@ -292,7 +291,7 @@ fn parse_repetitions_flag(text: &str) -> Result<usize> {
 
 /// `parse_duration` for clap.
 pub fn parse_duration_flag(text: &str) -> Result<Duration> {
-    parse_duration(text).ok_or_else(|| "expected a duration like 200ms or 60s".into())
+    parse_duration(text).ok_or_else(|| "expected a duration like 200ms or 10s".into())
 }
 
 /// Spells a `clap::ValueEnum` value the way the command line takes it.

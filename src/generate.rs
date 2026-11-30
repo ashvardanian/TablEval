@@ -25,7 +25,7 @@ struct Cli {
     /// Destination folder; `data/tpch-sf<scale>` when unset.
     #[arg(long, env = "TABLEVAL_OUTPUT")]
     output: Option<PathBuf>,
-    /// Generator threads, 0 for all cores.
+    /// Generator threads, 0 for every core in the affinity mask.
     #[arg(long, env = "TABLEVAL_THREADS", default_value = "0", value_parser = parse_threads_flag)]
     threads: Threads,
 }

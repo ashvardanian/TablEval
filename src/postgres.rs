@@ -35,7 +35,7 @@ const IMAGE: &str = "postgres:18.6";
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
-    /// Time limit for container start and readiness.
+    /// Time limit for container start and readiness, like 120s.
     #[arg(long, env = "TABLEVAL_STARTUP_TIME_LIMIT", default_value = "120s", value_parser = parse_duration_flag)]
     startup_time_limit: Duration,
 }
