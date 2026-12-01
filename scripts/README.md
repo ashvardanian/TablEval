@@ -4,7 +4,8 @@
 
 - `load-throughput.svg`: fact-table rows loaded per second.
 - `query-seconds.svg`: the fastest hot run of every query, one panel per dataset, row count and query.
-- `speedup-over-duckdb.svg`: each query's speedup over the baseline backend against the fact-table rows, for sweeps over `--rows`.
+- `speedup-over-duckdb.svg`: each query's speedup over the baseline backend across a `--rows` sweep.
+  A point needs a baseline run with the same thread count, source and fact-table row count.
 - `memory.svg`: peak client RSS, plus the server container's peak memory.
 
 They use RetriEval's and CrudEval's palette, cream marks on a `#C44536` field.

@@ -32,9 +32,14 @@ def fact_rows(report):
     return next(t["rows"] for t in report["dataset"]["tables"] if t["name"] == fact)
 
 
-def label(report):
+def series(report):
+    """The backend, thread count and source a run's bars and speedup line belong to."""
     workload = report["workload"]
-    return f"{report['config']['backend']} · {workload['threads'][0]} threads · {workload['source'][0]}"
+    return report["config"]["backend"], workload["threads"][0], workload["source"][0]
+
+
+def label(backend, threads, source):
+    return f"{backend} · {threads} threads · {source}"
 
 
 def duration(report, *names):
@@ -180,13 +185,15 @@ def main():
         group = f"{dataset(report)} · {fact_rows(report):,} rows"
         load = report.get("load")
         if load and load["status"] == "completed":
-            loads[group].append((label(report), load["throughput"], False))
-        memory[group].append((label(report), peak_memory(report) / 2**30, False))
+            loads[group].append((label(*series(report)), load["throughput"], False))
+        memory[group].append(
+            (label(*series(report)), peak_memory(report) / 2**30, False)
+        )
         for query in report["queries"]:
             if query["status"] in TIMED:
                 hatched = query["status"] == "mismatch"
                 queries[f"{group} · {query['query']}"].append(
-                    (label(report), seconds(query), hatched)
+                    (label(*series(report)), seconds(query), hatched)
                 )
     bars(output, "load-throughput", "Fact-table rows loaded / second", loads)
     bars(
@@ -207,20 +214,13 @@ def main():
     for report in reports:
         for query in report["queries"]:
             if query["status"] == "completed":
-                key = (dataset(report), query["query"], label(report))
+                key = (dataset(report), query["query"], series(report))
                 timings[key][fact_rows(report)] = seconds(query)
     panels = defaultdict(dict)
-    for (name, query, text), points in timings.items():
-        baseline = next(
-            (
-                v
-                for (n, q, t), v in timings.items()
-                if n == name and q == query and t.startswith(args.baseline + " ")
-            ),
-            None,
-        )
+    for (name, query, (backend, *setup)), points in timings.items():
+        baseline = timings.get((name, query, (args.baseline, *setup)))
         if baseline:
-            panels[f"{name} · {query}"][text] = sorted(
+            panels[f"{name} · {query}"][(backend, *setup)] = sorted(
                 (rows, baseline[rows] / value)
                 for rows, value in points.items()
                 if rows in baseline and value
@@ -239,15 +239,15 @@ def main():
             squeeze=False,
         )
         for axis, (title, lines) in zip(axes.flat, panels.items()):
-            for text, points in sorted(lines.items()):
-                is_baseline = text.startswith(args.baseline + " ")
+            for (backend, *setup), points in sorted(lines.items()):
+                is_baseline = backend == args.baseline
                 axis.plot(
                     *zip(*points),
                     marker="o",
                     color=THEME["ink"],
                     alpha=1.0 if is_baseline else 0.6,
                     linestyle="--" if is_baseline else "-",
-                    label=text,
+                    label=label(backend, *setup),
                 )
             axis.set_xscale("log")
             axis.set_yscale("log")
