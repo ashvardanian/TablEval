@@ -690,8 +690,8 @@ impl UstoreBackend {
                 if device.vendor != GPUVendor::Nvidia {
                     return Err("--gather gpu reads columns back through the CUDA driver alone".into());
                 }
-                let executor = Executor::for_vram(&[device.ordinal as i32], None, 0, Gds::Automatic)
-                    .map_err(|e| e.to_string())?;
+                let executor =
+                    Executor::for_vram(&[device.ordinal as i32], None, 0, Gds::Automatic).map_err(|e| e.to_string())?;
                 let driver = Driver::open(device.vendor_ordinal)?;
                 let lane = Lane {
                     ring: ring(),
@@ -708,10 +708,15 @@ impl UstoreBackend {
             }
             Gather::Cpu => {
                 let threads = (output::budget().cores / lanes_count).max(1);
+                let paths = std::iter::once(path)
+                    .chain(further.iter().map(PathBuf::as_path))
+                    .map(Path::to_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("a data directory is not UTF-8")?;
                 let lanes = (0..lanes_count)
                     .map(|_| -> Result<Lane> {
-                        let executor =
-                            Executor::for_nvme(threads, &IOOptions::default(), &[], &[]).map_err(|e| e.to_string())?;
+                        let executor = Executor::for_nvme(threads, &IOOptions::default(), &paths, &[])
+                            .map_err(|e| e.to_string())?;
                         Ok(Lane {
                             ring: ring(),
                             executor: Some(executor),
@@ -1562,14 +1567,17 @@ impl StoredDocuments {
         for (partition, (folder, table)) in self.folders.iter().zip(&self.tables).enumerate() {
             let (name, index) = partition_of(&table.name).ok_or("a documents table names no partition")?;
             let cores = &allowed[(partition * share).min(allowed.len() - share)..][..share];
+            let paths = [folder.to_str().ok_or("a data directory is not UTF-8")?];
             let lanes = (0..lanes)
                 .map(|_| -> Result<Lane> {
                     let executor = match self.engine {
                         // An executor pins its threads from the first core its creator may run on, so each
                         // partition's executor is made on that partition's own share of the cores
                         Engine::NVME => Some(
-                            on_cores(cores, || Executor::for_nvme(threads, &IOOptions::default(), &[], &[]))?
-                                .map_err(|e| e.to_string())?,
+                            on_cores(cores, || {
+                                Executor::for_nvme(threads, &IOOptions::default(), &paths, &[])
+                            })?
+                            .map_err(|e| e.to_string())?,
                         ),
                         _ => None,
                     };
@@ -1798,14 +1806,16 @@ mod tests {
         tableval::fixture::write_taxi_fixture(&root.path().join("taxi")).unwrap();
         let dataset = tableval::Dataset::open(&root.path().join("taxi")).unwrap();
         let storage = root.path().join("storage");
+        let further = root.path().join("further");
         std::fs::create_dir_all(&storage).unwrap();
+        std::fs::create_dir_all(&further).unwrap();
         let configuration = Configuration {
             rows: None,
             threads: tableval::Threads(std::num::NonZeroUsize::new(3).unwrap()),
             source: Source::Loaded,
         };
         let settings = settings(Gather::Cpu, None, KeyOrder::Spread);
-        let mut backend = UstoreBackend::open(&configuration, &storage, Vec::new(), settings).unwrap();
+        let mut backend = UstoreBackend::open(&configuration, &storage, vec![further], settings).unwrap();
         backend.load(&dataset.tables(None).unwrap(), Source::Loaded).unwrap();
         let query = &dataset.queries[0];
         let mut answers = [Answer::default(), Answer::default()];
