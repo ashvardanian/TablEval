@@ -690,8 +690,7 @@ impl UstoreBackend {
                 if device.vendor != GPUVendor::Nvidia {
                     return Err("--gather gpu reads columns back through the CUDA driver alone".into());
                 }
-                // SAFETY: a null stream leaves the executor the one it owns on the device.
-                let executor = unsafe { Executor::for_vram(device.ordinal as i32, null_mut(), 0, Gds::Automatic) }
+                let executor = Executor::for_vram(&[device.ordinal as i32], None, 0, Gds::Automatic)
                     .map_err(|e| e.to_string())?;
                 let driver = Driver::open(device.vendor_ordinal)?;
                 let lane = Lane {
