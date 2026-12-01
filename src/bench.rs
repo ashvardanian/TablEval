@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// Version of the report layout, bumped when a field changes meaning.
-const REPORT_SCHEMA_VERSION: u32 = 1;
+const REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// What happens to the engine's storage before each query's cold run.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -94,6 +94,7 @@ pub struct CommonArgs {
     pub repetitions: usize,
     /// A cold run slower than this, like 60s, skips its hot runs; it never interrupts a running query.
     #[arg(long, env = "TABLEVAL_TIME_LIMIT", value_parser = parse_duration_flag)]
+    #[serde(skip)]
     pub time_limit: Option<Duration>,
     /// answers checks result digests, none skips them.
     #[arg(long, env = "TABLEVAL_VERIFY", value_enum, default_value = "answers")]
@@ -485,6 +486,9 @@ pub fn run(
                     queries: Vec::new(),
                 };
                 report.config.insert("backend_options".into(), backend_options.clone());
+                if let Some(limit) = args.time_limit {
+                    report.config.insert("time_limit".into(), spell_duration(limit).into());
+                }
                 if cfg!(feature = "count-allocations") {
                     report.config.insert(
                         "allocations_scope".into(),
@@ -771,6 +775,10 @@ fn measure_query(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -783,5 +791,58 @@ mod tests {
         assert_eq!(spell_duration(Duration::from_millis(1500)), "1500ms");
         assert_eq!(parse_size("512MB"), Some(512 << 20));
         assert_eq!(spell_size(3 << 30), "3GB");
+    }
+
+    struct Stub;
+
+    impl Backend for Stub {
+        fn metadata(&self) -> BTreeMap<String, Value> {
+            BTreeMap::from([("backend".into(), "stub".into())])
+        }
+        fn load(&mut self, _: &[Table], _: Source) -> Result<()> {
+            Ok(())
+        }
+        fn run(&mut self, _: &Query, _: &mut Answer) -> Result<Executed> {
+            Ok(Executed { seconds: 0.0 })
+        }
+    }
+
+    #[test]
+    fn reports_record_the_time_limit_in_config() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("taxi");
+        fixture::write_taxi_fixture(&dataset).unwrap();
+        let output = root.path().join("results");
+        for time_limit in [None, Some(Duration::from_secs(60))] {
+            let args = CommonArgs {
+                dataset: dataset.clone(),
+                suite: None,
+                rows: Vec::new(),
+                threads: vec![Threads(NonZeroUsize::MIN)],
+                source: vec![Source::Loaded],
+                queries: Vec::new(),
+                repetitions: 1,
+                time_limit,
+                verify: Verify::None,
+                data_dir: vec![root.path().join("data")],
+                output: output.clone(),
+                memory_limit: None,
+                perf_counters: false,
+                between_runs: BetweenRuns::Keep,
+            };
+            run(args, (), &[], |_, _| Ok(Box::new_in(Stub, System))).unwrap();
+        }
+        let mut limits: Vec<Option<String>> = std::fs::read_dir(&output)
+            .unwrap()
+            .map(|entry| {
+                let report: Value = serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                assert!(report["workload"].get("time_limit").is_none());
+                report["config"]
+                    .get("time_limit")
+                    .map(|limit| limit.as_str().unwrap().to_owned())
+            })
+            .collect();
+        limits.sort();
+        assert_eq!(limits, [None, Some("60s".to_owned())]);
     }
 }

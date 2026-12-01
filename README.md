@@ -318,6 +318,8 @@ The load phase records its status, wall time, fact-table rows per second, sample
 Servers are sampled through their container's cgroup v2 counters every 100 ms; where the host cannot reach the cgroup, as with Docker Desktop, a `docker stats` snapshot after the phase stands in.
 Each query records its status, cold and hot seconds, result rows, digest, whether a pinned answer was checked, and the same resource figures over all its runs.
 Every phase counts its page faults, and with the `count-allocations` feature its Rust heap allocations too, which routes every allocation through a counter.
+The layout is schema version 2, which `scripts/plot.py` checks along with version 1.
+`config.time_limit` is the `--time-limit` spelled as the flag takes it, like `60s`, and is absent when unset.
 Statuses are `completed`, `unsupported`, `failed`, `timed-out` and `mismatch`; any `failed` or `mismatch` ends the run with a nonzero status after the remaining queries.
 
 ```sh

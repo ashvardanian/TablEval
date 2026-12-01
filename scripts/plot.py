@@ -38,7 +38,7 @@ def label(report):
 
 
 def dataset(report):
-    return f"{report['dataset']['suite']} · {Path(report['dataset']['path']).name}"
+    return f"{report['dataset']['suite']} · {Path(report['dataset']['path']).name} · schema {report['schema_version']}"
 
 
 def seconds(query):
@@ -122,7 +122,7 @@ def main():
     )
     reports = [json.loads(path.read_text()) for path in paths]
     for path, report in zip(paths, reports):
-        if report.get("schema_version") != 1:
+        if report.get("schema_version") not in (1, 2):
             raise ValueError(f"Unsupported report schema: {path}")
     if not reports:
         parser.error("No reports found")
