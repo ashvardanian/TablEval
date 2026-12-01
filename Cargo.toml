@@ -83,8 +83,8 @@ sysinfo = { version = "0.39", default-features = false, features = ["system", "d
 libc = "0.2"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
 arrow = { version = "60", default-features = false, features = ["ffi", "ipc"] }
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", optional = true }
-ustore = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UStore", optional = true, default-features = false, features = [
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "77e367475a12d8895ffcbd73e2ec63fde7ad4eb7", optional = true }
+ustore = { version = "1.0.0-rc.1", git = "https://github.com/unum-cloud/UStore", rev = "b6b12730a1121cdac7f33627fdee305e855bcbb2", optional = true, default-features = false, features = [
     "leveldb",
     "nvme",
     "rocksdb",

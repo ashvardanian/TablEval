@@ -11,3 +11,8 @@ __pycache__/
 # Datasets and engine storage are per-machine; the folder itself is tracked through its README.
 data/*
 !data/README.md
+
+.claude/
+/.venv*/
+CMakeUserPresets.json
+/build*/
