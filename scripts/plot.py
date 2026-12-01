@@ -37,8 +37,36 @@ def label(report):
     return f"{report['config']['backend']} · {workload['threads'][0]} threads · {workload['source'][0]}"
 
 
+def duration(report, *names):
+    """A duration a report records under one of `names`, in its config or an older schema's workload."""
+    sources = (report.get("config") or {}, report.get("workload") or {})
+    value = next(
+        (source[name] for source in sources for name in names if source.get(name)), None
+    )
+    if isinstance(value, dict):
+        milliseconds = value["secs"] * 1000 + value["nanos"] // 1_000_000
+        seconds, remainder = divmod(milliseconds, 1000)
+        return f"{milliseconds}ms" if remainder else f"{seconds}s"
+    return value
+
+
+def time_limit(report):
+    """The run's time limit, or None when its report records none."""
+    return duration(report, "time_limit", "duration")
+
+
+def warmup(report):
+    """The run's warmup, or None when its report records none."""
+    return duration(report, "warmup")
+
+
 def dataset(report):
-    return f"{report['dataset']['suite']} · {Path(report['dataset']['path']).name} · schema {report['schema_version']}"
+    text = f"{report['dataset']['suite']} · {Path(report['dataset']['path']).name} · schema {report['schema_version']}"
+    if limit := time_limit(report):
+        text += f" · {limit} limit"
+    if warm := warmup(report):
+        text += f" · {warm} warmup"
+    return text
 
 
 def seconds(query):
