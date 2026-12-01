@@ -17,6 +17,14 @@ use tableval::{
     output, run, unsupported, Answer, Backend, CommonArgs, Configuration, Executed, Query, Result, Source, Table,
 };
 
+unsafe extern "C" {
+    fn duckdb_register_static_extensions() -> i32;
+}
+
+// libduckdb-sys links its autoregister after the loader's archive, so an earlier use must pull it.
+#[used]
+static STATIC_EXTENSIONS_LOADER: unsafe extern "C" fn() -> i32 = duckdb_register_static_extensions;
+
 #[derive(Parser)]
 struct Cli {
     #[command(flatten)]
