@@ -47,11 +47,13 @@ The backend reads the draw before its timer starts and checks each partition's r
 
 An error starting with `unsupported` marks a query or source the engine cannot express; the runner records it as `unsupported` and moves on.
 Any other error is `failed`, and the run exits nonzero after finishing the remaining queries.
-A query whose digest differs from the pinned answer, or whose hot runs disagree with its cold run, is `mismatch`.
+A query whose rows differ from the pinned answer, or whose hot runs disagree with its cold run, is `mismatch`.
 
 `Answer` reduces rows to one hash each and the result to the hash of the sorted row hashes, so row order never matters.
 Numbers of every type round to eight significant digits and print as integers when integral; strings that read as numbers take the same path, and timestamps drop the `T` and trailing fractional zeros.
 That lets a `COUNT(*)` returned as `BIGINT`, `DOUBLE` or `DECIMAL`, and a sum accumulated in a different order, match.
+Against a pinned answer with Q01's `avg_qty`, `avg_price` and `avg_disc`, the first run compares cell by cell instead, pairing rows by their other cells, and those averages match as TPC-H validates averages: within 1% of the pinned value after rounding both to the nearest 1/100th.
+That way an engine averaging decimals at a fixed scale matches too, while every digest keeps eight significant digits.
 
 DuckDB, the Arrow baseline and the shared code use Arrow 60; DataFusion pins Arrow 59.
 Its batches move into Arrow 60 through the C Data Interface, zero-copy, so one Arrow reader fills every `Answer`.

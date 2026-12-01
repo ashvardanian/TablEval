@@ -124,15 +124,16 @@ fn assert_answers(
         loaded_any = true;
         let mut answered = 0;
         for query in &dataset.queries {
-            let mut answer = Answer::default();
+            let expected = expected(query);
+            let mut answer = Answer::for_pinned(expected.as_ref());
             match backend.run(query, &mut answer) {
                 Err(error) if error.starts_with(UNSUPPORTED) => continue,
                 Err(error) => problems.push(format!("{source:?} {}: {error}", query.name)),
                 Ok(_) => {
-                    let digest = answer.digest(query.ties);
-                    let pinned = expected(query).map(|mut expected| (expected.digest(query.ties), expected.rows()));
+                    let pinned = expected
+                        .map(|mut expected| (answer.matches_pinned(&mut expected, query.ties), expected.rows()));
                     match pinned {
-                        Some((pinned, rows)) if pinned != digest => problems.push(format!(
+                        Some((false, rows)) => problems.push(format!(
                             "{source:?} {}: {} rows differ from the {rows} pinned rows",
                             query.name,
                             answer.rows()

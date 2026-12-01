@@ -545,11 +545,27 @@ impl Dataset {
         };
         let queries = match suite {
             Suite::Taxi => TAXI.iter().map(|(name, sql)| query(name, sql, false)).collect(),
-            Suite::Tpch => TPCH
-                .iter()
-                .enumerate()
-                .map(|(index, sql)| query(&format!("q{:02}", index + 1), sql, false))
-                .collect(),
+            Suite::Tpch => {
+                let orders: u64 = tables
+                    .iter()
+                    .find(|(name, _)| name == "orders")
+                    .map_or(0, |(_, parts)| parts.iter().map(|part| part.rows).sum());
+                if orders == 0 {
+                    return Err(format!("{}: `orders` holds no rows to scale Q11 by", path.display()));
+                }
+                // qgen sets Q11's FRACTION to 0.0001 / SF, and `q11.sql` carries the SF 1 value.
+                let fraction = format!("{:.10}", 0.0001 * 1_500_000.0 / orders as f64);
+                TPCH.iter()
+                    .enumerate()
+                    .map(|(index, sql)| {
+                        let name = format!("q{:02}", index + 1);
+                        match index {
+                            10 => query(&name, &sql.replace("0.0001000000", &fraction), false),
+                            _ => query(&name, sql, false),
+                        }
+                    })
+                    .collect()
+            }
             Suite::Clickbench => {
                 let file = path.join("queries.sql");
                 let text = std::fs::read_to_string(&file)
@@ -863,7 +879,12 @@ mod tests {
 
     #[test]
     fn tpch_answers_parse() {
-        let answer = Answer::from_text(TPCH_ANSWERS_SF1[0], '|');
+        let answer = Answer::from_text(&format!("{}\n", TPCH_ANSWERS_SF1[0]), '|');
         assert_eq!(answer.rows(), 4);
+        let mut pinned = Answer::from_text(TPCH_ANSWERS_SF0_01[16], '|');
+        let mut null = Answer::default();
+        null.push_null();
+        null.end_row();
+        assert_eq!(pinned.digest(false), null.digest(false));
     }
 }

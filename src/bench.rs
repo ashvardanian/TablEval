@@ -707,7 +707,7 @@ fn measure_query(
         hardware_counters: None,
         error: None,
     };
-    let mut answer = Answer::default();
+    let mut answer = Answer::for_pinned(expected.as_ref());
     if args.between_runs != BetweenRuns::Keep {
         backend.reopen()?;
     }
@@ -735,7 +735,7 @@ fn measure_query(
                     first_digest = Some(digest);
                     report.digest = Some(format!("{digest:016x}"));
                     if let Some(mut expected) = expected.take() {
-                        if expected.digest(query.ties) != digest {
+                        if !answer.matches_pinned(&mut expected, query.ties) {
                             report.status = Status::Mismatch;
                             report.error = Some(format!(
                                 "{} rows differ from the {} pinned rows",
@@ -744,6 +744,7 @@ fn measure_query(
                             ));
                         }
                     }
+                    answer.finish_pinned_comparison();
                 }
                 Some(first) if first != digest => {
                     report.status = Status::Mismatch;

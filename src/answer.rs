@@ -4,7 +4,8 @@
 //! `COUNT(*)` returned as `BIGINT`, `DOUBLE` or `DECIMAL`, and a sum accumulated in a different order,
 //! all land on the same text. Strings that read as numbers take the same path, and timestamps print with
 //! a space between date and time and no trailing fractional zeros. Row order is not part of the digest,
-//! so queries without a total `ORDER BY` still compare.
+//! so queries without a total `ORDER BY` still compare. Only Q01's three pinned averages compare as
+//! TPC-H validates averages, so an engine averaging decimals at a fixed scale matches.
 
 use arrow::{
     array::{Array, ArrayAccessor, ArrayRef, AsArray, Float64Array, RecordBatch},
@@ -40,18 +41,56 @@ fn fnv(hash: u64, bytes: &[u8]) -> u64 {
         .fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME))
 }
 
-/// Result rows reduced to one hash per row; the cells of the row being written are kept until `end_row`.
+/// The `avg_*` columns of TPC-H Q01, the only averages its validation output pins.
+const PINNED_AVERAGES: [&str; 3] = ["avg_qty", "avg_price", "avg_disc"];
+
+/// TPC-H Clause 2.1.3.5, in whole cents so that the 1% bound is exact where cents fit in an `f64`.
+fn average_matches(expected: f64, actual: f64) -> bool {
+    if !expected.is_finite() || !actual.is_finite() {
+        return expected == actual || expected.is_nan() && actual.is_nan();
+    }
+    let (expected, actual) = match expected.abs().max(actual.abs()) < f64::MAX / 100.0 {
+        true => ((expected * 100.0).round(), (actual * 100.0).round()),
+        false => (expected, actual),
+    };
+    (actual - expected).abs() <= expected.abs() / 100.0
+}
+
+/// Result rows reduced to one hash per row, the row being written kept until `end_row`;
+/// an answer with Q01's averages keeps every row whole for `matches_pinned`.
 #[derive(Default)]
 pub struct Answer {
     row: Vec<u8>,
     row_hashes: Vec<u64>,
     number: String,
+    averages: Vec<usize>,
+    column: usize,
+    values: Vec<f64>,
+    kept: Vec<(Vec<u8>, Vec<f64>)>,
 }
 
 impl Answer {
+    /// An empty answer keeping its rows for `matches_pinned` when `expected` has Q01's averages.
+    pub fn for_pinned(expected: Option<&Answer>) -> Self {
+        Self {
+            averages: expected.map_or_else(Vec::new, |expected| expected.averages.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// Stops keeping rows once the cold run was compared, so hot runs only hash.
+    pub fn finish_pinned_comparison(&mut self) {
+        self.averages.clear();
+        self.values.clear();
+        self.kept.clear();
+    }
+
     pub fn clear(&mut self) {
         self.row.clear();
         self.row_hashes.clear();
+        self.column = 0;
+        self.values.clear();
+        self.kept.clear();
     }
 
     pub fn rows(&self) -> u64 {
@@ -65,6 +104,9 @@ impl Answer {
     pub fn push_f64(&mut self, value: f64) {
         use std::fmt::Write as _;
 
+        if self.averages.contains(&self.column) {
+            self.values.push(value);
+        }
         self.number.clear();
         let _ = write!(self.number, "{value:.precision$e}", precision = SIGNIFICANT_DIGITS - 1);
         let rounded: f64 = self.number.parse().unwrap_or(value);
@@ -73,7 +115,7 @@ impl Answer {
             let _ = write!(self.number, "{}", rounded as i64);
         }
         self.row.extend_from_slice(self.number.as_bytes());
-        self.row.push(0x1f);
+        self.end_cell();
     }
 
     pub fn push_str(&mut self, value: &str) {
@@ -84,7 +126,7 @@ impl Answer {
         let datetime = bytes.len() >= 19 && bytes[4] == b'-' && matches!(bytes[10], b'T' | b' ') && bytes[13] == b':';
         if !datetime {
             self.row.extend_from_slice(bytes);
-            self.row.push(0x1f);
+            self.end_cell();
             return;
         }
         let mut text = value;
@@ -94,17 +136,26 @@ impl Answer {
         self.row.extend_from_slice(&text.as_bytes()[..10]);
         self.row.push(b' ');
         self.row.extend_from_slice(&text.as_bytes()[11..]);
-        self.row.push(0x1f);
+        self.end_cell();
     }
 
     pub fn push_null(&mut self) {
         self.row.extend_from_slice(b"\0null");
+        self.end_cell();
+    }
+
+    fn end_cell(&mut self) {
         self.row.push(0x1f);
+        self.column += 1;
     }
 
     pub fn end_row(&mut self) {
         self.row_hashes.push(fnv(FNV_OFFSET, &self.row));
+        if !self.averages.is_empty() {
+            self.kept.push((self.row.clone(), std::mem::take(&mut self.values)));
+        }
         self.row.clear();
+        self.column = 0;
     }
 
     /// The order-independent digest; with `ties`, only the row count, since tied rows under a `LIMIT` may
@@ -119,13 +170,66 @@ impl Answer {
             .fold(FNV_OFFSET, |hash, row| fnv(hash, &row.to_le_bytes()))
     }
 
-    /// Reads an answer file: a header line, then one row per line with cells split by `separator`.
+    /// Whether the rows match the pinned `expected` ones, with averages as TPC-H validates them.
+    pub fn matches_pinned(&mut self, expected: &mut Answer, ties: bool) -> bool {
+        if ties || expected.averages.is_empty() {
+            return self.digest(ties) == expected.digest(ties);
+        }
+        if self.kept.len() != expected.kept.len() {
+            return false;
+        }
+        fn exact<'row>(row: &'row [u8], averages: &'row [usize]) -> impl Iterator<Item = &'row [u8]> {
+            row.split(|&byte| byte == 0x1f)
+                .enumerate()
+                .filter(|(column, _)| !averages.contains(column))
+                .map(|(_, cell)| cell)
+        }
+        let averages = &expected.averages;
+        self.kept
+            .sort_by(|(left, _), (right, _)| exact(left, averages).cmp(exact(right, averages)));
+        expected
+            .kept
+            .sort_by(|(left, _), (right, _)| exact(left, averages).cmp(exact(right, averages)));
+        let numeric = |cell: &[u8]| std::str::from_utf8(cell).is_ok_and(|text| text.parse::<f64>().is_ok());
+        for ((row, values), (pinned, pinned_values)) in self.kept.iter().zip(&expected.kept) {
+            let (cells, pinned_cells) = (row.split(|&byte| byte == 0x1f), pinned.split(|&byte| byte == 0x1f));
+            if cells.clone().count() != pinned_cells.clone().count() {
+                return false;
+            }
+            let (mut values, mut pinned_values) = (values.iter(), pinned_values.iter());
+            for (column, (cell, pinned)) in cells.zip(pinned_cells).enumerate() {
+                let matches = match expected.averages.contains(&column) && numeric(cell) && numeric(pinned) {
+                    true => pinned_values
+                        .next()
+                        .zip(values.next())
+                        .is_some_and(|(&pinned, &value)| average_matches(pinned, value)),
+                    false => cell == pinned,
+                };
+                if !matches {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads an answer file: a header line, then one row per line with cells split by `separator`;
+    /// an empty cell is `NULL`, as DuckDB writes it, so one column reads an empty line as `NULL`.
     pub fn from_text(text: &str, separator: char) -> Self {
         let mut answer = Self::default();
-        for line in text.lines().skip(1).filter(|line| !line.is_empty()) {
+        let mut lines = text.lines();
+        let header = lines.next().unwrap_or_default();
+        let columns = header.split(separator).count();
+        answer.averages = header
+            .split(separator)
+            .enumerate()
+            .filter(|(_, name)| PINNED_AVERAGES.contains(name))
+            .map(|(column, _)| column)
+            .collect();
+        for line in lines.filter(|line| !line.is_empty() || columns == 1) {
             for cell in line.split(separator) {
                 match cell {
-                    "NULL" => answer.push_null(),
+                    "" | "NULL" => answer.push_null(),
                     _ => answer.push_str(cell),
                 }
             }
@@ -391,6 +495,40 @@ mod tests {
         float.push_str("56586554400.7301");
         float.end_row();
         assert_eq!(integer.digest(false), float.digest(false));
+        let matches = |rows: &[(&str, f64, f64)]| {
+            let mut pinned = Answer::from_text(
+                "flag|sum_qty|avg_qty\nA|37734107|25.45498783454988\nN|991417|0.05\n",
+                '|',
+            );
+            let mut answer = Answer::for_pinned(Some(&pinned));
+            for &(flag, sum, average) in rows {
+                answer.push_str(flag);
+                answer.push_f64(sum);
+                answer.push_f64(average);
+                answer.end_row();
+            }
+            answer.matches_pinned(&mut pinned, false)
+        };
+        assert!(matches(&[("N", 991417.0, 0.050081), ("A", 37734107.4, 25.456)]));
+        assert!(matches(&[("A", 37734107.0, 25.7), ("N", 991417.0, 0.05)]));
+        assert!(!matches(&[("A", 37734107.0, 25.72), ("N", 991417.0, 0.05)]));
+        assert!(!matches(&[("A", 37734110.0, 25.45), ("N", 991417.0, 0.05)]));
+        let mut pinned = Answer::from_text("avg_price|flag\n9.99|A\n10|B\n", '|');
+        let mut answer = Answer::for_pinned(Some(&pinned));
+        for (average, flag) in [(10.0, "A"), (9.99, "B")] {
+            answer.push_f64(average);
+            answer.push_str(flag);
+            answer.end_row();
+        }
+        assert!(answer.matches_pinned(&mut pinned, false));
+        let specials = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 25.45];
+        for (row, &expected) in specials.iter().enumerate() {
+            for (column, &actual) in specials.iter().enumerate() {
+                assert_eq!(average_matches(expected, actual), row == column);
+            }
+        }
+        assert!(!average_matches(1e308, 1e307));
+        assert!(!average_matches(1e308, f64::INFINITY));
     }
 
     #[test]

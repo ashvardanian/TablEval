@@ -2,6 +2,7 @@
 
 The 22 queries and their answers at scale factors 0.01 and 1 come from DuckDB's `tpch` extension, under `extension/tpch/dbgen/` in [duckdb/duckdb](https://github.com/duckdb/duckdb).
 They carry the TPC-H specification's validation parameters, so `tabl-generate` output, which matches `dbgen` row for row, reproduces the answers exactly.
+Q11's `FRACTION` is 0.0001 / SF, so `q11.sql` holds the scale 1 value and each dataset's queries carry the fraction for its own scale.
 
 DuckDB is distributed under the MIT License:
 
