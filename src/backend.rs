@@ -32,7 +32,7 @@ pub struct Table {
     pub bytes: u64,
 }
 
-/// Engine time of one query run, measured around execution and materialization, before the answer is filled.
+/// Engine time of one query run, measured around execution and materialization, excluding time spent filling `Answer`.
 pub struct Executed {
     pub seconds: f64,
 }
@@ -51,7 +51,8 @@ pub trait Backend {
     /// Ingests the tables for `Source::Loaded`, registers their Parquet parts for `Source::Parquet`, or opens the
     /// stores of the documents suite's partitions, one table each, for `Source::Stored`.
     fn load(&mut self, tables: &[Table], source: Source) -> Result<()>;
-    /// Runs one query to completion and writes its rows into `answer` after the engine has materialized them.
+    /// Runs one query to completion and writes its rows into `answer`, excluding time spent filling `answer` from
+    /// `Executed`.
     fn run(&mut self, query: &Query, answer: &mut Answer) -> Result<Executed>;
     /// Bytes the engine's own storage occupies after loading.
     fn disk_bytes(&self) -> Result<u64> {

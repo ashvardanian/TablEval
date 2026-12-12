@@ -50,7 +50,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex, PoisonError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use arrow::{
@@ -1321,6 +1321,7 @@ fn key_bytes(keys: &[Key]) -> Vec<u8> {
 }
 
 /// The cores this process may run on, in order.
+#[cfg(target_os = "linux")]
 fn allowed_cores() -> Result<Vec<usize>> {
     // SAFETY: the kernel fills a zeroed bit set within its size.
     let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1332,7 +1333,15 @@ fn allowed_cores() -> Result<Vec<usize>> {
         .collect())
 }
 
+/// Logical core ordinals when the platform exposes no CPU affinity mask.
+#[cfg(not(target_os = "linux"))]
+fn allowed_cores() -> Result<Vec<usize>> {
+    let count = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    Ok((0..count).collect())
+}
+
 /// Runs `make` with the calling thread confined to `cores`, restoring its mask afterwards.
+#[cfg(target_os = "linux")]
 fn on_cores<T>(cores: &[usize], make: impl FnOnce() -> T) -> Result<T> {
     // SAFETY: both masks are plain bit sets the kernel reads and fills within their size.
     let mut previous: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1349,6 +1358,12 @@ fn on_cores<T>(cores: &[usize], make: impl FnOnce() -> T) -> Result<T> {
     let made = make();
     unsafe { libc::sched_setaffinity(0, size, &previous) };
     Ok(made)
+}
+
+/// Runs `make` directly when the platform exposes no CPU affinity mask.
+#[cfg(not(target_os = "linux"))]
+fn on_cores<T>(_cores: &[usize], make: impl FnOnce() -> T) -> Result<T> {
+    Ok(make())
 }
 
 /// The store a load left in `folder`, read-only: the NVMe database its one manifest names, or the RocksDB directory.
@@ -1437,8 +1452,17 @@ fn sample_partition(partition: &Partition, wanted: usize, requested: &Requested)
 }
 
 /// Walks every document of `partition` with a docs cursor per lane, the lanes split at quantiles of `drawn`, each pull
-/// gathering `fields` into typed batches the cursor splits over its executor's threads, which Arrow takes in place.
-fn scan_partition(partition: &Partition, drawn: &[[u8; 16]], fields: &[DocumentField]) -> Result<Vec<RecordBatch>> {
+/// gathering `fields` into typed batches the cursor splits over its executor's threads, which Arrow takes in place, and
+/// streaming each batch into `consume` so its arena returns to the lane's ring. Each lane sums only its engine segments
+/// outside `consume`, and the partition reports its setup plus the longest lane; `StoredDocuments::run` reports the
+/// longest partition overall.
+fn scan_partition(
+    partition: &Partition,
+    drawn: &[[u8; 16]],
+    fields: &[DocumentField],
+    consume: &(impl Fn(&RecordBatch) -> Result<()> + Sync),
+) -> Result<(usize, Duration)> {
+    let setup = Instant::now();
     let mut sorted = drawn.to_vec();
     sorted.sort_unstable();
     let lanes = partition.lanes.len();
@@ -1458,6 +1482,7 @@ fn scan_partition(partition: &Partition, drawn: &[[u8; 16]], fields: &[DocumentF
         .collect();
     let names: Vec<&str> = fields.iter().map(|field| field.name).collect();
     let requested = Requested::of(&names, &fields_schema(fields))?;
+    let setup_time = setup.elapsed();
     std::thread::scope(|scope| {
         let walks: Vec<_> = partition
             .lanes
@@ -1465,7 +1490,9 @@ fn scan_partition(partition: &Partition, drawn: &[[u8; 16]], fields: &[DocumentF
             .zip(ranges)
             .map(|(lane, range)| {
                 let requested = &requested;
-                scope.spawn(move || -> Result<Vec<RecordBatch>> {
+                scope.spawn(move || -> Result<(usize, Duration)> {
+                    let mut engine_time = Duration::ZERO;
+                    let mut segment = Instant::now();
                     let snapshot = partition.database.snapshot().map_err(|e| e.to_string())?;
                     let view = match &lane.executor {
                         Some(executor) => snapshot.on(executor),
@@ -1479,7 +1506,7 @@ fn scan_partition(partition: &Partition, drawn: &[[u8; 16]], fields: &[DocumentF
                         .docs_cursor(partition.collection, range, config)
                         .map_err(|e| e.to_string())?;
                     let mut imported = vec![ImportedBytes::default(); requested.columns.len()];
-                    let mut batches = Vec::new();
+                    let mut rows = 0usize;
                     loop {
                         // Each pull's columns stay in its arena until Arrow releases the last of them
                         let mut arena = lane.ring.take_or_new()?;
@@ -1518,18 +1545,27 @@ fn scan_partition(partition: &Partition, drawn: &[[u8; 16]], fields: &[DocumentF
                             }
                             let cells =
                                 RecordBatch::try_new(requested.schema.clone(), arrays).map_err(|e| e.to_string())?;
-                            batches.push(keyed_batch(keys, &cells)?);
+                            let batch = keyed_batch(keys, &cells)?;
+                            engine_time += segment.elapsed();
+                            consume(&batch)?;
+                            rows += batch.num_rows();
+                            drop(batch);
+                            segment = Instant::now();
                         }
                     }
-                    Ok(batches)
+                    engine_time += segment.elapsed();
+                    Ok((rows, engine_time))
                 })
             })
             .collect();
-        let mut batches = Vec::new();
+        let mut rows = 0usize;
+        let mut engine_time = Duration::ZERO;
         for walk in walks {
-            batches.extend(walk.join().map_err(|_| "a scan lane panicked".to_owned())??);
+            let (lane_rows, lane_time) = walk.join().map_err(|_| "a scan lane panicked".to_owned())??;
+            rows += lane_rows;
+            engine_time = engine_time.max(lane_time);
         }
-        Ok(batches)
+        Ok((rows, setup_time + engine_time))
     })
 }
 
@@ -1640,6 +1676,43 @@ impl Backend for StoredDocuments {
             vacant.insert(Draw::read(&documents.keys)?);
         }
         let draw = &self.draws[&documents.keys];
+        if documents.workload == Workload::Scan {
+            let answer = Mutex::new(answer);
+            let consume = |batch: &RecordBatch| {
+                answer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_batches(std::slice::from_ref(batch))
+            };
+            let scanned = std::thread::scope(|scope| {
+                // Every partition starts before the first join
+                let partitions: Vec<_> = self
+                    .partitions
+                    .iter()
+                    .map(|partition| {
+                        let (drawn, consume) = (&draw.keys[partition.index], &consume);
+                        scope.spawn(move || scan_partition(partition, drawn, documents.fields, consume))
+                    })
+                    .collect();
+                partitions
+                    .into_iter()
+                    .map(|partition| partition.join().map_err(|_| "a partition panicked".to_owned())?)
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let mut engine_time = Duration::ZERO;
+            for (partition, (rows, partition_time)) in self.partitions.iter().zip(scanned) {
+                engine_time = engine_time.max(partition_time);
+                if rows as u64 != partition.rows {
+                    return Err(format!(
+                        "partition {} answered {rows} of {} rows",
+                        partition.index, partition.rows
+                    ));
+                }
+            }
+            return Ok(Executed {
+                seconds: engine_time.as_secs_f64(),
+            });
+        }
         let requested = requested_documents(documents.fields);
         let start = Instant::now();
         let gathered = std::thread::scope(|scope| {
@@ -1656,7 +1729,7 @@ impl Backend for StoredDocuments {
                                 gather_partition(partition, &keys, requested)
                             }
                             Workload::SampleGather => sample_partition(partition, drawn.len(), requested),
-                            Workload::Scan => scan_partition(partition, drawn, documents.fields),
+                            Workload::Scan => unreachable!(),
                         }
                     })
                 })
@@ -1872,5 +1945,128 @@ mod tests {
         assert_eq!(metadata["backend"], json!("ustore-sampled"));
         assert_eq!(metadata["sampling_rate"], json!(0.5));
         assert_eq!(metadata["exact"], json!(false));
+    }
+
+    #[test]
+    fn stored_documents_scan_matches_keyed_gather() {
+        let root = tempfile::tempdir().unwrap();
+        let partitions = [root.path().join("p0"), root.path().join("p1")];
+        // One partition exceeds `BATCH_ROWS` so the scan takes a second cursor pull and reuses its arena
+        let partition_rows = [BATCH_ROWS as u64 + 1, 128];
+        let total_rows: u64 = partition_rows.iter().sum();
+        let mut drawn = vec![Vec::new(), Vec::new()];
+        let mut next_key = 0u64;
+        for (partition, (folder, &count)) in partitions.iter().zip(&partition_rows).enumerate() {
+            std::fs::create_dir_all(folder).unwrap();
+            let manifest = folder.join("alphafold.ustore.json");
+            let database = Database::open_nvme(&NVMEOptions::at(manifest.to_str().unwrap())).unwrap();
+            let collection = database.collection_create("alphafold", Modality::Docs).unwrap();
+            let chunk_size = 16_384u64;
+            let mut remaining = count;
+            while remaining > 0 {
+                let take = remaining.min(chunk_size);
+                let docs: Vec<([u8; 16], String)> = (0..take)
+                    .map(|offset| {
+                        let row = next_key + offset;
+                        (
+                            u128::from(row).to_be_bytes(),
+                            format!(
+                                r#"{{"uniprot_accession":"P{row:06}","taxonomy_id":{},"organism":"Org {row}"}}"#,
+                                9606 + row % 17
+                            ),
+                        )
+                    })
+                    .collect();
+                let entries: Vec<DocumentEntry<'_, Json>> = docs
+                    .iter()
+                    .map(|(key, text)| DocumentEntry::new(Key::from(*key), text.as_str()))
+                    .collect();
+                database
+                    .head()
+                    .docs_write(
+                        collection,
+                        entries.as_slice(),
+                        Modification::Upsert,
+                        Durability::Buffered,
+                    )
+                    .unwrap();
+                drawn[partition].extend(docs.iter().map(|(key, _)| *key));
+                next_key += take;
+                remaining -= take;
+            }
+            database.head().flush().unwrap();
+        }
+        let keys_folder = root.path().join("keys");
+        std::fs::create_dir_all(&keys_folder).unwrap();
+        Draw {
+            collection: "alphafold".to_owned(),
+            keys: drawn,
+            rows: partition_rows.to_vec(),
+        }
+        .write(&keys_folder.join(format!("{total_rows}.arrow")))
+        .unwrap();
+        let dataset = tableval::Dataset::open_documents(&keys_folder).unwrap();
+        let configuration = Configuration {
+            rows: None,
+            threads: tableval::Threads(std::num::NonZeroUsize::new(4).unwrap()),
+            source: Source::Stored,
+        };
+        let mut backend = StoredDocuments::open(
+            &configuration,
+            &partitions[0],
+            vec![partitions[1].clone()],
+            Engine::NVME,
+            Arenas::Ring,
+        );
+        backend.load(&dataset.tables(None).unwrap(), Source::Stored).unwrap();
+        for suffix in ["f1", "f3"] {
+            let gather_query = dataset
+                .queries
+                .iter()
+                .find(|query| query.name.starts_with("keyed-gather-") && query.name.ends_with(suffix))
+                .unwrap();
+            let scan_query = dataset
+                .queries
+                .iter()
+                .find(|query| query.name == format!("scan-{suffix}"))
+                .unwrap();
+            let mut gathered = Answer::default();
+            let mut scanned = Answer::default();
+            backend.run(gather_query, &mut gathered).unwrap();
+            let executed = backend.run(scan_query, &mut scanned).unwrap();
+            assert!(executed.seconds > 0.0);
+            assert_eq!(scanned.rows(), total_rows);
+            assert_eq!(scanned.rows(), gathered.rows());
+            assert_eq!(scanned.digest(false), gathered.digest(false));
+        }
+        let scan_f1 = dataset
+            .queries
+            .iter()
+            .find(|query| query.name == "scan-f1")
+            .unwrap()
+            .documents
+            .as_ref()
+            .unwrap();
+        let delay = Duration::from_millis(50);
+        let partition = &backend.partitions[0];
+        let drawn = &backend.draws[&scan_f1.keys].keys[partition.index];
+        let delayed_answer = Mutex::new(Answer::default());
+        let batches_pushed = AtomicUsize::new(0);
+        let wall_start = Instant::now();
+        let (rows, engine_time) = scan_partition(partition, drawn, scan_f1.fields, &|batch| {
+            std::thread::sleep(delay);
+            batches_pushed.fetch_add(1, Ordering::Relaxed);
+            delayed_answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_batches(std::slice::from_ref(batch))
+        })
+        .unwrap();
+        let wall = wall_start.elapsed();
+        let expected_delay = delay * batches_pushed.load(Ordering::Relaxed) as u32;
+        assert_eq!(rows as u64, partition.rows);
+        assert!(batches_pushed.load(Ordering::Relaxed) >= 2);
+        assert!(wall >= expected_delay);
+        assert!(wall.saturating_sub(engine_time) >= expected_delay - Duration::from_millis(10));
     }
 }
